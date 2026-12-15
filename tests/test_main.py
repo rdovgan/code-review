@@ -162,3 +162,74 @@ def test_queue_review_hard_limit_leaves_two_minutes_after_soft_and_stamps_enqueu
         kwargs = mock_apply.call_args.kwargs
         assert kwargs["time_limit"] - kwargs["soft_time_limit"] == 120
         assert isinstance(kwargs["args"][0]["enqueued_at"], float)
+
+
+def _post_webhook(path, payload, headers, adapter):
+    from fastapi.testclient import TestClient
+    from structlog.testing import capture_logs
+
+    from app.main import app
+
+    with patch("app.main.get_adapter", return_value=adapter), \
+         patch("app.main.metrics.inc_webhook") as mock_inc, \
+         capture_logs() as logs:
+        response = TestClient(app).post(path, json=payload, headers=headers)
+    ignored = [entry for entry in logs if entry["event"] == "webhook_ignored"]
+    return response, ignored, mock_inc
+
+
+def test_webhook_ignored_event_is_logged_with_repo_and_event():
+    adapter = MagicMock()
+    adapter.validate_webhook.return_value = True
+    payload = {"pullrequest": {"destination": {"repository": {"full_name": "ws/repo"}}}}
+
+    response, ignored, mock_inc = _post_webhook(
+        "/webhook/bitbucket", payload, {"x-event-key": "repo:push"}, adapter)
+
+    assert response.json() == {"status": "ignored", "reason": "event_not_reviewable"}
+    assert ignored == [{
+        "event": "webhook_ignored", "log_level": "info", "platform": "bitbucket",
+        "reason": "event_not_reviewable", "repo": "ws/repo", "webhook_event": "repo:push",
+    }]
+    mock_inc.assert_called_once_with("ignored")
+
+
+def test_webhook_skipped_by_adapter_is_logged_with_action():
+    adapter = MagicMock()
+    adapter.validate_webhook.return_value = True
+    adapter.parse_webhook.return_value = None
+    payload = {"action": "closed", "repository": {"full_name": "org/repo"}, "pull_request": {}}
+
+    response, ignored, _ = _post_webhook(
+        "/webhook/github", payload, {"x-github-event": "pull_request"}, adapter)
+
+    assert response.json()["reason"] == "skipped_by_adapter"
+    assert len(ignored) == 1
+    assert ignored[0]["platform"] == "github"
+    assert ignored[0]["repo"] == "org/repo"
+    assert ignored[0]["webhook_event"] == "pull_request:closed"
+
+
+def test_webhook_without_repository_is_logged():
+    response, ignored, mock_inc = _post_webhook(
+        "/webhook/gitlab", {"object_kind": "push"}, {}, MagicMock())
+
+    assert response.json() == {"status": "ignored", "reason": "no_repository"}
+    assert ignored[0]["reason"] == "no_repository"
+    mock_inc.assert_called_once_with("ignored")
+
+
+def test_queue_review_logs_already_queued():
+    from structlog.testing import capture_logs
+
+    from app.main import _queue_review
+
+    mock_redis = MagicMock()
+    mock_redis.set = AsyncMock(return_value=False)
+    mock_redis.aclose = AsyncMock()
+    with patch("app.main.aioredis.from_url", return_value=mock_redis), capture_logs() as logs:
+        asyncio.run(_queue_review(_make_pr_context(), "bitbucket", MagicMock()))
+
+    ignored = [entry for entry in logs if entry["event"] == "webhook_ignored"]
+    assert ignored[0]["reason"] == "already_queued"
+    assert ignored[0]["repo"] == "workspace/repo"

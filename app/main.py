@@ -106,6 +106,13 @@ def _extract_repo_info(payload: dict, platform: str) -> tuple[str, str]:
     return (parts[0], parts[1]) if len(parts) == 2 else ("", "")
 
 
+def _ignored(platform: str, reason: str, repo: str = "", event: str = "") -> JSONResponse:
+    """Log and count a webhook that is accepted but not reviewed."""
+    logger.info("webhook_ignored", platform=platform, reason=reason, repo=repo, webhook_event=event)
+    metrics.inc_webhook("ignored")
+    return JSONResponse(status_code=200, content={"status": "ignored", "reason": reason})
+
+
 async def _queue_review(pr_context, platform: str, adapter) -> JSONResponse:
     """Deduplicate and queue a review task with dynamic time limits."""
     dedup_key = review_lock_key(pr_context.repo_full_name, pr_context.pr_id)
@@ -119,6 +126,8 @@ async def _queue_review(pr_context, platform: str, adapter) -> JSONResponse:
         metrics.inc_webhook("error")
         return JSONResponse(status_code=503, content={"error": "redis_unavailable"})
     if not acquired:
+        logger.info("webhook_ignored", platform=platform, reason="already_queued",
+                    repo=pr_context.repo_full_name, pr=pr_context.pr_id)
         metrics.inc_webhook("already_queued")
         return JSONResponse(status_code=200, content={"status": "already_queued"})
 
@@ -163,7 +172,7 @@ async def webhook_bitbucket(request: Request):
 
     workspace, repo_slug = _extract_repo_info(payload, "bitbucket")
     if not workspace or not repo_slug:
-        return JSONResponse(status_code=200, content={"status": "ignored"})
+        return _ignored("bitbucket", "no_repository")
 
     try:
         adapter = get_adapter("bitbucket", workspace, repo_slug, settings)
@@ -176,14 +185,13 @@ async def webhook_bitbucket(request: Request):
         return JSONResponse(status_code=401, content={"error": "Invalid signature"})
 
     event_key = request.headers.get("x-event-key", "")
+    repo = f"{workspace}/{repo_slug}"
     if event_key and event_key not in ("pullrequest:created", "pullrequest:updated", "pullrequest:comment_created"):
-        metrics.inc_webhook("ignored")
-        return JSONResponse(status_code=200, content={"status": "ignored", "reason": "event_not_reviewable"})
+        return _ignored("bitbucket", "event_not_reviewable", repo, event_key)
 
     pr_context = adapter.parse_webhook(payload)
     if pr_context is None:
-        metrics.inc_webhook("ignored")
-        return JSONResponse(status_code=200, content={"status": "ignored"})
+        return _ignored("bitbucket", "skipped_by_adapter", repo, event_key)
 
     return await _queue_review(pr_context, "bitbucket", adapter)
 
@@ -199,7 +207,7 @@ async def webhook_github(request: Request):
 
     workspace, repo_slug = _extract_repo_info(payload, "github")
     if not workspace or not repo_slug:
-        return JSONResponse(status_code=200, content={"status": "ignored"})
+        return _ignored("github", "no_repository")
 
     try:
         adapter = get_adapter("github", workspace, repo_slug, settings)
@@ -212,14 +220,13 @@ async def webhook_github(request: Request):
         return JSONResponse(status_code=401, content={"error": "Invalid signature"})
 
     event_type = request.headers.get("x-github-event", "")
+    repo = f"{workspace}/{repo_slug}"
     if event_type and event_type not in ("pull_request", "issue_comment"):
-        metrics.inc_webhook("ignored")
-        return JSONResponse(status_code=200, content={"status": "ignored", "reason": "event_not_reviewable"})
+        return _ignored("github", "event_not_reviewable", repo, event_type)
 
     pr_context = adapter.parse_webhook(payload)
     if pr_context is None:
-        metrics.inc_webhook("ignored")
-        return JSONResponse(status_code=200, content={"status": "ignored"})
+        return _ignored("github", "skipped_by_adapter", repo, f"{event_type}:{payload.get('action', '')}")
 
     return await _queue_review(pr_context, "github", adapter)
 
@@ -235,7 +242,7 @@ async def webhook_gitlab(request: Request):
 
     workspace, repo_slug = _extract_repo_info(payload, "gitlab")
     if not workspace or not repo_slug:
-        return JSONResponse(status_code=200, content={"status": "ignored"})
+        return _ignored("gitlab", "no_repository")
 
     try:
         adapter = get_adapter("gitlab", workspace, repo_slug, settings)
@@ -248,13 +255,13 @@ async def webhook_gitlab(request: Request):
         return JSONResponse(status_code=401, content={"error": "Invalid signature"})
 
     object_kind = payload.get("object_kind", "")
+    repo = f"{workspace}/{repo_slug}"
     if object_kind and object_kind != "merge_request":
-        metrics.inc_webhook("ignored")
-        return JSONResponse(status_code=200, content={"status": "ignored", "reason": "event_not_reviewable"})
+        return _ignored("gitlab", "event_not_reviewable", repo, object_kind)
 
     pr_context = adapter.parse_webhook(payload)
     if pr_context is None:
-        metrics.inc_webhook("ignored")
-        return JSONResponse(status_code=200, content={"status": "ignored"})
+        action = payload.get("object_attributes", {}).get("action", "")
+        return _ignored("gitlab", "skipped_by_adapter", repo, f"{object_kind}:{action}")
 
     return await _queue_review(pr_context, "gitlab", adapter)
